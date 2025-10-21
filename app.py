@@ -165,29 +165,37 @@ async def fill_black_borders(img, prompt: str) -> Image.Image:
             "x-goog-api-key": API_KEY
         }
 
-        # Настройки прокси
+        # Настройки прокси (только если поддерживается)
         proxy_url = "http://E31cha:hxycdk@45.147.183.125:8000"
 
-        async with httpx.AsyncClient(proxy=proxy_url) as client:
-            resp = await client.post(GEMINI_URL, headers=headers, json=payload, timeout=60)
-            resp.raise_for_status()
-            resp_json = resp.json()
-            
-            # Извлекаем расширенное изображение из ответа
-            for candidate in resp_json.get("candidates", []):
-                for part in candidate.get("content", {}).get("parts", []):
-                    inline = part.get("inlineData") or part.get("inline_data")
-                    if inline and inline.get("data"):
-                        extended_data = base64.b64decode(inline["data"])
-                        with Image.open(BytesIO(extended_data)) as extended_img:
-                            extended_img = extended_img.convert('RGB')
-                            # Масштабируем до нужного размера
-                            result = extended_img.resize((width, height), Image.Resampling.LANCZOS)
-                            logger.info("Изображение успешно расширено")
-                            return result
-            
-            raise Exception("No extended image in response")
-            
+        # Проверяем, поддерживает ли httpx прокси
+        try:
+            # Пробуем создать клиент с прокси
+            async with httpx.AsyncClient(proxy=proxy_url) as client:
+                resp = await client.post(GEMINI_URL, headers=headers, json=payload, timeout=60)
+        except TypeError:
+            # Если прокси не поддерживается, используем обычный клиент
+            async with httpx.AsyncClient() as client:
+                resp = await client.post(GEMINI_URL, headers=headers, json=payload, timeout=60)
+        
+        resp.raise_for_status()
+        resp_json = resp.json()
+        
+        # Извлекаем расширенное изображение из ответа
+        for candidate in resp_json.get("candidates", []):
+            for part in candidate.get("content", {}).get("parts", []):
+                inline = part.get("inlineData") or part.get("inline_data")
+                if inline and inline.get("data"):
+                    extended_data = base64.b64decode(inline["data"])
+                    with Image.open(BytesIO(extended_data)) as extended_img:
+                        extended_img = extended_img.convert('RGB')
+                        # Масштабируем до нужного размера
+                        result = extended_img.resize((width, height), Image.Resampling.LANCZOS)
+                        logger.info("Изображение успешно расширено")
+                        return result
+        
+        raise Exception("No extended image in response")
+        
     except Exception as e:
         logger.error(f"Ошибка расширения изображения: {e}")
         return img
@@ -212,47 +220,54 @@ async def generate_image_with_retry(prompt: str, max_retries: int = 3) -> str:
                 "x-goog-api-key": API_KEY
             }
 
-            # Настройки прокси
+            # Настройки прокси (только если поддерживается)
             proxy_url = "http://E31cha:hxycdk@45.147.183.125:8000"
             
-            async with httpx.AsyncClient(proxy=proxy_url) as client:
-                resp = await client.post(GEMINI_URL, headers=headers, json=payload, timeout=60)
+            # Проверяем, поддерживает ли httpx прокси
+            try:
+                # Пробуем создать клиент с прокси
+                async with httpx.AsyncClient(proxy=proxy_url) as client:
+                    resp = await client.post(GEMINI_URL, headers=headers, json=payload, timeout=60)
+            except TypeError:
+                # Если прокси не поддерживается, используем обычный клиент
+                async with httpx.AsyncClient() as client:
+                    resp = await client.post(GEMINI_URL, headers=headers, json=payload, timeout=60)
+            
+            if resp.status_code == 429:
+                # Обрабатываем ошибку квоты
+                error_data = resp.json()
+                retry_after = 60  # По умолчанию 60 секунд
                 
-                if resp.status_code == 429:
-                    # Обрабатываем ошибку квоты
-                    error_data = resp.json()
-                    retry_after = 60  # По умолчанию 60 секунд
-                    
-                    # Пытаемся извлечь время ожидания из ошибки
-                    try:
-                        details = error_data.get("error", {}).get("details", [])
-                        for detail in details:
-                            if detail.get("@type") == "type.googleapis.com/google.rpc.RetryInfo":
-                                retry_info = detail.get("retryDelay", "")
-                                if retry_info.endswith("s"):
-                                    retry_after = int(float(retry_info[:-1]))
-                                    break
-                    except:
-                        pass
-                    
-                    if attempt < max_retries - 1:
-                        logger.warning(f"Quota exceeded, retrying in {retry_after} seconds (attempt {attempt + 1}/{max_retries})")
-                        await asyncio.sleep(retry_after)
-                        continue
-                    else:
-                        raise Exception(f"Quota exceeded after {max_retries} attempts")
+                # Пытаемся извлечь время ожидания из ошибки
+                try:
+                    details = error_data.get("error", {}).get("details", [])
+                    for detail in details:
+                        if detail.get("@type") == "type.googleapis.com/google.rpc.RetryInfo":
+                            retry_info = detail.get("retryDelay", "")
+                            if retry_info.endswith("s"):
+                                retry_after = int(float(retry_info[:-1]))
+                                break
+                except:
+                    pass
                 
-                resp.raise_for_status()
-                resp_json = resp.json()
-                
-                # Извлекаем изображение из ответа
-                for candidate in resp_json.get("candidates", []):
-                    for part in candidate.get("content", {}).get("parts", []):
-                        inline = part.get("inlineData") or part.get("inline_data")
-                        if inline and inline.get("data"):
-                            return inline["data"]
-                
-                raise Exception("No image in response")
+                if attempt < max_retries - 1:
+                    logger.warning(f"Quota exceeded, retrying in {retry_after} seconds (attempt {attempt + 1}/{max_retries})")
+                    await asyncio.sleep(retry_after)
+                    continue
+                else:
+                    raise Exception(f"Quota exceeded after {max_retries} attempts")
+            
+            resp.raise_for_status()
+            resp_json = resp.json()
+            
+            # Извлекаем изображение из ответа
+            for candidate in resp_json.get("candidates", []):
+                for part in candidate.get("content", {}).get("parts", []):
+                    inline = part.get("inlineData") or part.get("inline_data")
+                    if inline and inline.get("data"):
+                        return inline["data"]
+            
+            raise Exception("No image in response")
                 
         except httpx.HTTPStatusError as e:
             if e.response.status_code == 429:
