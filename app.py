@@ -2,6 +2,7 @@ from fastapi import FastAPI, Request, HTTPException
 from fastapi.responses import JSONResponse, HTMLResponse, FileResponse
 from fastapi.staticfiles import StaticFiles
 from fastapi.templating import Jinja2Templates
+from fastapi.middleware.cors import CORSMiddleware
 import os
 import httpx
 import base64
@@ -10,7 +11,7 @@ import time
 import json
 from datetime import datetime
 from dotenv import load_dotenv
-from PIL import Image, ImageOps
+from PIL import Image, ImageOps, ImageDraw, ImageFilter
 from io import BytesIO
 import asyncio
 
@@ -21,7 +22,18 @@ logging.basicConfig(level=logging.INFO)
 logger = logging.getLogger(__name__)
 
 app = FastAPI()
+
+# Добавляем CORS middleware
+app.add_middleware(
+    CORSMiddleware,
+    allow_origins=["*"],  # В продакшене лучше указать конкретные домены
+    allow_credentials=True,
+    allow_methods=["*"],
+    allow_headers=["*"],
+)
+
 app.mount("/static", StaticFiles(directory="static"), name="static")
+app.mount("/images", StaticFiles(directory="images"), name="images")
 templates = Jinja2Templates(directory="templates")
 
 # Конфигурация Gemini API
@@ -34,7 +46,7 @@ ENABLE_IMAGE_GENERATION = True
 IMAGE_GENERATION_MESSAGE = "🎨 Генерация изображений временно недоступна из-за ограничений API. Попробуйте позже."
 
 # Папка для сохранения изображений
-UPLOAD_FOLDER = 'generated_images'
+UPLOAD_FOLDER = 'images'
 METADATA_FILE = os.path.join(UPLOAD_FOLDER, 'metadata.json')
 
 if not os.path.exists(UPLOAD_FOLDER):
@@ -77,128 +89,134 @@ async def home(request: Request):
 
 async def fill_black_borders(img, prompt: str) -> Image.Image:
     """Заполняет черные полосы сгенерированным контентом"""
-    # Конвертируем в RGB для анализа
     if img.mode != 'RGB':
         img = img.convert('RGB')
-    
-    # Получаем размеры изображения
     width, height = img.size
-    
-    # Анализируем черные области (сверху/снизу и слева/справа)
     black_threshold = 30
-    border_size = int(min(width, height) * 0.05)  # 5% от меньшей стороны
-    
-    # Проверяем верхнюю область
-    top_black = False
-    if border_size > 0:
-        top_pixels = sum(1 for x in range(width) for y in range(min(border_size, height))
-                        if all(img.getpixel((x, y))[c] < black_threshold for c in range(3)))
-        top_black = top_pixels > (width * border_size * 0.8)  # 80% черных пикселей
-    
-    # Проверяем нижнюю область
-    bottom_black = False
-    if border_size > 0 and height > border_size:
-        bottom_pixels = sum(1 for x in range(width) for y in range(max(0, height - border_size), height)
-                           if all(img.getpixel((x, y))[c] < black_threshold for c in range(3)))
-        bottom_black = bottom_pixels > (width * border_size * 0.8)
-    
-    # Проверяем левую область
-    left_black = False
-    if border_size > 0:
-        left_pixels = sum(1 for x in range(min(border_size, width)) for y in range(height)
-                         if all(img.getpixel((x, y))[c] < black_threshold for c in range(3)))
-        left_black = left_pixels > (border_size * height * 0.8)
-    
-    # Проверяем правую область
-    right_black = False
-    if border_size > 0 and width > border_size:
-        right_pixels = sum(1 for x in range(max(0, width - border_size), width) for y in range(height)
-                          if all(img.getpixel((x, y))[c] < black_threshold for c in range(3)))
-        right_black = right_pixels > (border_size * height * 0.8)
-    
-    # Если нет черных областей, возвращаем оригинал
-    if not (top_black or bottom_black or left_black or right_black):
+    # Определяем толщину черных полей путём сканирования краёв
+    def scan_top():
+        for y in range(height):
+            if any(img.getpixel((x, y))[c] > black_threshold for x in range(width) for c in range(3)):
+                return y
+        return 0
+    def scan_bottom():
+        for y in range(height - 1, -1, -1):
+            if any(img.getpixel((x, y))[c] > black_threshold for x in range(width) for c in range(3)):
+                return height - 1 - y
+        return 0
+    def scan_left():
+        for x in range(width):
+            if any(img.getpixel((x, y))[c] > black_threshold for y in range(height) for c in range(3)):
+                return x
+        return 0
+    def scan_right():
+        for x in range(width - 1, -1, -1):
+            if any(img.getpixel((x, y))[c] > black_threshold for y in range(height) for c in range(3)):
+                return width - 1 - x
+        return 0
+    top_thick = scan_top()
+    bottom_thick = scan_bottom()
+    left_thick = scan_left()
+    right_thick = scan_right()
+    # Логируем толщины для отладки
+    logger.info(f"Detected border thicknesses - top: {top_thick}px, bottom: {bottom_thick}px, left: {left_thick}px, right: {right_thick}px")
+    if not (top_thick or bottom_thick or left_thick or right_thick):
         logger.info("Черные полосы не обнаружены")
         return img
+    border_types = []
+    if top_thick: border_types.append(f"top {top_thick}px")
+    if bottom_thick: border_types.append(f"bottom {bottom_thick}px")
+    if left_thick: border_types.append(f"left {left_thick}px")
+    if right_thick: border_types.append(f"right {right_thick}px")
+    border_desc = ", ".join(border_types)
+    # Создаем маску для черных областей
+    mask = Image.new('L', (width, height), 0)  # Черная маска
+    mask_draw = ImageDraw.Draw(mask)
     
-    logger.info(f"Обнаружены черные полосы: верх={top_black}, низ={bottom_black}, лево={left_black}, право={right_black}")
+    # Закрашиваем белым только черные области
+    if top_thick > 0:
+        mask_draw.rectangle([0, 0, width, top_thick], fill=255)
+    if bottom_thick > 0:
+        mask_draw.rectangle([0, height - bottom_thick, width, height], fill=255)
+    if left_thick > 0:
+        mask_draw.rectangle([0, 0, left_thick, height], fill=255)
+    if right_thick > 0:
+        mask_draw.rectangle([width - right_thick, 0, width, height], fill=255)
     
-    try:
-        # Конвертируем изображение в base64 для отправки в Gemini
-        img_buffer = BytesIO()
-        img.save(img_buffer, format='PNG')
-        img_b64 = base64.b64encode(img_buffer.getvalue()).decode()
-        
-        # Формируем специфичный промпт в зависимости от типа черных полос
-        border_types = []
-        if top_black:
-            border_types.append("top")
-        if bottom_black:
-            border_types.append("bottom")
-        if left_black:
-            border_types.append("left")
-        if right_black:
-            border_types.append("right")
-        
-        border_description = ", ".join(border_types)
-        extend_prompt = f"Extend the image to fill the black border areas on the {border_description} side(s) with matching content from the original scene. Seamlessly continue the existing composition. {prompt}"
-        
-        # Отправляем запрос в Gemini с изображением
-        payload = {
-            "contents": [
-                {
-                    "parts": [
-                        { "text": extend_prompt },
-                        {
-                            "inline_data": {
-                                "mime_type": "image/png",
-                                "data": img_b64
-                            }
-                        }
-                    ]
-                }
+    extend_prompt = f"Fill the white masked areas with appropriate content that seamlessly continues the scene. Do not alter the black areas. Keep the exact same image dimensions: {width}x{height} pixels. {prompt}"
+    # Настройки прокси для fill_black_borders (опционально)
+    proxy_url = os.getenv("HTTP_PROXY") or "http://E31cha:hxycdk@45.147.183.125:8000"
+
+    # Генерация расширения через API с маской
+    img_buffer = BytesIO()
+    img.save(img_buffer, format='PNG')
+    img_b64 = base64.b64encode(img_buffer.getvalue()).decode()
+    
+    mask_buffer = BytesIO()
+    mask.save(mask_buffer, format='PNG')
+    mask_b64 = base64.b64encode(mask_buffer.getvalue()).decode()
+    
+    payload = {
+        "contents": [{
+            "parts": [
+                {"text": extend_prompt},
+                {"inline_data": {"mime_type": "image/png", "data": img_b64}},
+                {"inline_data": {"mime_type": "image/png", "data": mask_b64}}
             ]
-        }
-
-        headers = {
-            "Content-Type": "application/json",
-            "x-goog-api-key": API_KEY
-        }
-
-        # Настройки прокси (только если поддерживается)
-        proxy_url = "http://E31cha:hxycdk@45.147.183.125:8000"
-
-        # Проверяем, поддерживает ли httpx прокси
+        }]
+    }
+    headers = {"Content-Type":"application/json","x-goog-api-key": API_KEY}
+    # Попытка с прокси и без
+    for attempt in (0,):
         try:
-            # Пробуем создать клиент с прокси
-            async with httpx.AsyncClient(proxy=proxy_url) as client:
-                resp = await client.post(GEMINI_URL, headers=headers, json=payload, timeout=60)
-        except TypeError:
-            # Если прокси не поддерживается, используем обычный клиент
-            async with httpx.AsyncClient() as client:
-                resp = await client.post(GEMINI_URL, headers=headers, json=payload, timeout=60)
-        
-        resp.raise_for_status()
-        resp_json = resp.json()
-        
-        # Извлекаем расширенное изображение из ответа
-        for candidate in resp_json.get("candidates", []):
-            for part in candidate.get("content", {}).get("parts", []):
-                inline = part.get("inlineData") or part.get("inline_data")
-                if inline and inline.get("data"):
-                    extended_data = base64.b64decode(inline["data"])
-                    with Image.open(BytesIO(extended_data)) as extended_img:
-                        extended_img = extended_img.convert('RGB')
-                        # Масштабируем до нужного размера
-                        result = extended_img.resize((width, height), Image.Resampling.LANCZOS)
-                        logger.info("Изображение успешно расширено")
-                        return result
-        
-        raise Exception("No extended image in response")
-        
-    except Exception as e:
-        logger.error(f"Ошибка расширения изображения: {e}")
-        return img
+            try:
+                async with httpx.AsyncClient(proxy=proxy_url) as client:
+                    resp = await client.post(GEMINI_URL, headers=headers, json=payload, timeout=60)
+            except TypeError:
+                async with httpx.AsyncClient() as client:
+                    resp = await client.post(GEMINI_URL, headers=headers, json=payload, timeout=60)
+            resp.raise_for_status()
+            resp_json = resp.json()
+            # Получаем расширенное изображение
+            for candidate in resp_json.get("candidates", []):
+                for part in candidate.get("content", {}).get("parts", []):
+                    inline = part.get("inlineData") or part.get("inline_data")
+                    if inline and inline.get("data"):
+                        extended_data = base64.b64decode(inline['data'])
+                        with Image.open(BytesIO(extended_data)) as new_img:
+                            new_img = new_img.convert('RGB')
+                            # Принудительно изменяем размер к исходному
+                            new_img = new_img.resize((width, height), Image.Resampling.LANCZOS)
+                            # Composite inpainted areas
+                            result = img.copy()
+                            result.paste(new_img, (0, 0), mask)
+                            logger.info("Черные поля успешно заполнены через композитинг маски")
+                            # Smoothing: blur the composited result to cover any small artifacts
+                            blurred = result.filter(ImageFilter.GaussianBlur(radius=20))
+                            result.paste(blurred, (0, 0), mask)
+                            # Check if any black pixel remains
+                            pixels = result.load()
+                            found_black = False
+                            for x in range(width):
+                                for y in range(height):
+                                    if all(pixels[x,y][c] < black_threshold for c in range(3)):
+                                        found_black = True
+                                        break
+                                if found_black:
+                                    break
+                            if found_black:
+                                logger.info("Черные поля остались, генерируем полное изображение для заполнения")
+                                # Full regenerate as fallback
+                                full_prompt = f"Generate full resolution image at {width}x{height} that matches: {prompt}"
+                                b64 = await generate_image_with_retry(full_prompt)
+                                full_data = base64.b64decode(b64)
+                                with Image.open(BytesIO(full_data)) as full_img:
+                                    return full_img.convert('RGB').resize((width, height), Image.Resampling.LANCZOS)
+                            return result
+            raise Exception("No extended image in response")
+        except Exception as e:
+            logger.error(f"Ошибка расширения черных полей: {e}")
+            return img
 
 async def generate_image_with_retry(prompt: str, max_retries: int = 3) -> str:
     """Генерирует изображение с повторными попытками при ошибках квоты"""

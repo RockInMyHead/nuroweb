@@ -1,0 +1,26 @@
+{
+  "image_0223f5ff_1761650954.png": {
+    "width": 512,
+    "height": 512,
+    "prompt": "test",
+    "model": "Gemini 2.5 Flash",
+    "generation_time": 0,
+    "created": "2025-10-28T04:29:14.183495"
+  },
+  "image_5cf75719_1761651065.png": {
+    "width": 512,
+    "height": 512,
+    "prompt": "Universe of Harry Potter. машина",
+    "model": "Gemini 2.5 Flash",
+    "generation_time": 0,
+    "created": "2025-10-28T04:31:05.878189"
+  },
+  "image_c4a94b63_1761651346.png": {
+    "width": 512,
+    "height": 512,
+    "prompt": "Universe of Harry Potter. машина",
+    "model": "Gemini 2.5 Flash",
+    "generation_time": 0,
+    "created": "2025-10-28T04:35:46.710088"
+  }
+}
